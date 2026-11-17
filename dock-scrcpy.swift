@@ -15,7 +15,9 @@ let configPath = NSString("~/.config/dock-scrcpy.conf").expandingTildeInPath
 let iconSize = 128
 let fps: Double = 30
 
-// Shared-memory frame format: [seq UInt64][reserved UInt64][BGRA 128*128*4]
+// Shared-memory frame format: [seq UInt64][mode UInt64][BGRA 128*128*4]
+// mode: 0 = Android, 1 = iOS (master publishes it so viewers know whether a
+// Dock click should inject an adb tap).
 let shmHeaderSize = 16
 let shmPixelBytes = iconSize * iconSize * 4
 let shmSize = shmHeaderSize + shmPixelBytes
@@ -55,6 +57,12 @@ func boundingBox(_ crops: [CropRect]) -> CropRect {
     return CropRect(w: maxR - minX, h: maxB - minY, x: minX, y: minY)
 }
 
+// Declared before config loading: log() reads it while loadConfig runs.
+let myIndex: Int = {
+    guard let arg = CommandLine.arguments.dropFirst().first, let idx = Int(arg) else { return 0 }
+    return idx
+}()
+
 var turnScreenOffOnStart = true
 var devicePreference = "auto"  // "auto" | "ios" | "android"
 // Icon brightness gain applied when rendering (master only; viewers get the
@@ -63,18 +71,72 @@ var devicePreference = "auto"  // "auto" | "ios" | "android"
 var iconBrightness = 1.0
 let iconBrightnessRange = 0.2...1.5
 
+// Profiles: named crop sets (e.g. 横屏 widget vs 竖屏 floating window).
+// Top-level "windows" stays the active set (start.sh reads its count);
+// "profiles" keeps every saved set in menu order, "profile" names the active one.
+struct Profile { var name: String; var crops: [CropRect] }
+var profiles: [Profile] = []
+var activeProfile = ""
+
+// Set when the config file exists but can't be parsed: saving would replace a
+// typo'd file (and every profile in it) with defaults, so saves are refused.
+var configLoadFailed = false
+// Last parsed JSON object: saveConfig starts from it so hand-added keys survive.
+var rawConfig: [String: Any] = [:]
+
+func cropsFrom(_ any: Any?) -> [CropRect] {
+    ((any as? [[String: Any]]) ?? []).compactMap { CropRect.from($0) }
+}
+
 func loadConfig() -> [CropRect] {
+    // Top-level "windows" is authoritative (hand edits win); the active
+    // profile mirrors it. No profiles yet → adopt current crops as one.
+    var crops = loadRawConfig()
+    // Resolve the active name first: the fallback below must find it.
+    if activeProfile.isEmpty { activeProfile = profiles.first?.name ?? "默认" }
+    // Valid JSON but "windows" empty/invalid: fall back to the active profile
+    // instead of replacing it with defaults. Master writes the repaired
+    // "windows" back right away so start.sh's next count matches.
+    if crops.isEmpty {
+        crops = profiles.first { $0.name == activeProfile }?.crops ?? CropRect.defaultWindows
+        if myIndex == 0 && !configLoadFailed {
+            log("config \"windows\" empty/invalid — restored from profile \(activeProfile)")
+            saveConfig(crops)
+        }
+    }
+    if let i = profiles.firstIndex(where: { $0.name == activeProfile }) {
+        profiles[i].crops = crops
+    } else {
+        profiles.append(Profile(name: activeProfile, crops: crops))
+    }
+    return crops
+}
+
+// Returns [] when the JSON is valid but has no usable "windows" (caller falls
+// back to the active profile).
+private func loadRawConfig() -> [CropRect] {
     guard let data = FileManager.default.contents(atPath: configPath) else {
         return CropRect.defaultWindows
     }
     if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        rawConfig = json
         if let v = json["turnScreenOff"] as? Bool { turnScreenOffOnStart = v }
         if let v = json["device"] as? String { devicePreference = v }
         if let v = json["brightness"] as? Double { iconBrightness = min(max(v, iconBrightnessRange.lowerBound), iconBrightnessRange.upperBound) }
-        if let arr = json["windows"] as? [[String: Any]] {
-            let crops = arr.compactMap { CropRect.from($0) }
-            if !crops.isEmpty { return crops }
+        if let v = json["profile"] as? String { activeProfile = v.trimmingCharacters(in: .whitespacesAndNewlines) }
+        profiles = []
+        for d in (json["profiles"] as? [[String: Any]]) ?? [] {
+            let name = ((d["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let c = cropsFrom(d["windows"])
+            if name.isEmpty || c.isEmpty {
+                log("WARNING: config profile \"\(name)\" has no name or no valid windows — ignored (dropped on next save)")
+            } else if profiles.contains(where: { $0.name == name }) {
+                log("WARNING: duplicate config profile \"\(name)\" — keeping the first")
+            } else {
+                profiles.append(Profile(name: name, crops: c))
+            }
         }
+        return cropsFrom(json["windows"])
     }
     if let text = String(data: data, encoding: .utf8) {
         let crops = text.components(separatedBy: "\n").compactMap { CropRect.parse($0) }
@@ -83,26 +145,42 @@ func loadConfig() -> [CropRect] {
             return crops
         }
     }
+    configLoadFailed = true
+    log("ERROR: cannot parse \(configPath) — running with defaults, config will NOT be saved until fixed")
     return CropRect.defaultWindows
 }
 
+// Saves `crops` as the active set and into the active profile.
 func saveConfig(_ crops: [CropRect]) {
-    var obj: [String: Any] = [
-        "windows": crops.map(\.dict),
-        "turnScreenOff": turnScreenOffOnStart,
-    ]
-    if devicePreference != "auto" { obj["device"] = devicePreference }
-    if iconBrightness != 1.0 { obj["brightness"] = iconBrightness }
+    guard !configLoadFailed else {
+        log("config unparseable — refusing to save (fix \(configPath) and restart)")
+        return
+    }
+    if let i = profiles.firstIndex(where: { $0.name == activeProfile }) {
+        profiles[i].crops = crops
+    } else if !activeProfile.isEmpty {
+        profiles.append(Profile(name: activeProfile, crops: crops))
+    }
+    var obj = rawConfig  // keep unknown hand-added keys
+    obj["windows"] = crops.map(\.dict)
+    obj["turnScreenOff"] = turnScreenOffOnStart
+    if !profiles.isEmpty {
+        obj["profile"] = activeProfile
+        obj["profiles"] = profiles.map { ["name": $0.name, "windows": $0.crops.map(\.dict)] as [String: Any] }
+    }
+    obj["device"] = devicePreference != "auto" ? devicePreference : nil
+    obj["brightness"] = iconBrightness != 1.0 ? iconBrightness : nil
     guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return }
-    try? data.write(to: URL(fileURLWithPath: configPath))
+    rawConfig = obj
+    do {
+        try data.write(to: URL(fileURLWithPath: configPath), options: .atomic)  // no truncated file on crash
+    } catch {
+        log("ERROR: saving config failed: \(error.localizedDescription)")
+    }
 }
 
 var allCrops = loadConfig()
 
-let myIndex: Int = {
-    guard let arg = CommandLine.arguments.dropFirst().first, let idx = Int(arg) else { return 0 }
-    return idx
-}()
 let isMaster = myIndex == 0
 
 guard myIndex < allCrops.count else {
@@ -157,10 +235,18 @@ final class FrameBuffer {
         // Reset seq when creating: a stale file from an older run (or protocol)
         // can hold an odd seq, which would permanently invert the seqlock parity
         // and make viewers reject every frame as "write in flight".
-        if create { ptr.storeBytes(of: UInt64(0), toByteOffset: 0, as: UInt64.self) }
+        if create {
+            ptr.storeBytes(of: UInt64(0), toByteOffset: 0, as: UInt64.self)
+            ptr.storeBytes(of: UInt64(0), toByteOffset: 8, as: UInt64.self)
+        }
     }
 
     var seq: UInt64 { ptr.load(fromByteOffset: 0, as: UInt64.self) }
+    // Capture mode published by master (see header layout above).
+    var isiOS: Bool {
+        get { ptr.load(fromByteOffset: 8, as: UInt64.self) == 1 }
+        set { ptr.storeBytes(of: newValue ? 1 : 0, toByteOffset: 8, as: UInt64.self) }
+    }
 
     // Seqlock: odd seq = write in progress. A plain post-increment lets a reader
     // that copies during the write (before seq changes) pass its recheck.
@@ -295,9 +381,26 @@ func waitForAdbDevice() async {
 // Panel state is invisible to `dumpsys power` (wakefulness stays Awake) but the
 // *Internal* display's powerMode in `dumpsys SurfaceFlinger --displays` flips
 // On/Off. (scrcpy's own "scrcpy" virtual display always reads On — don't match it.)
-// nil = unknown (no device / unrecognized dump) → menu enables both items.
+// nil = unknown (no device / unrecognized dump) → toggle item reads "切换黑屏".
 // Main-thread only.
 var devicePanelOn: Bool? = nil
+
+// Physical display size from `wm size` — crops are in physical pixels.
+// nil = no device / unrecognized output.
+func queryDeviceScreenSize() -> (w: Int, h: Int)? {
+    let out = runAdb(["shell", "wm", "size"])
+    guard let line = out.split(separator: "\n").first(where: { $0.contains("Physical size:") }),
+          let dims = line.split(separator: ":").last?
+              .trimmingCharacters(in: .whitespaces).split(separator: "x").compactMap({ Int($0) }),
+          dims.count == 2 else { return nil }
+    return (dims[0], dims[1])
+}
+
+// Indices of crops that don't fit the screen. scrcpy exits on an out-of-bounds
+// --crop, which would turn into an endless exit-2 restart loop.
+func outOfBoundsCrops(_ crops: [CropRect], screen: (w: Int, h: Int)) -> [Int] {
+    crops.indices.filter { crops[$0].x + crops[$0].w > screen.w || crops[$0].y + crops[$0].h > screen.h }
+}
 
 func queryDevicePanelOn() -> Bool? {
     let out = runAdb(["shell", "dumpsys", "SurfaceFlinger", "--displays"])
@@ -479,28 +582,25 @@ final class MasterRenderer: NSObject, SCStreamOutput, AVCaptureVideoDataOutputSa
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from conn: AVCaptureConnection) {
         guard let buf = sb.imageBuffer else { return }
-        processFrame(CIImage(cvPixelBuffer: buf))
+        processFrame(CIImage(cvPixelBuffer: buf), fromiOS: true)
     }
 
-    func processFrame(_ ci: CIImage) {
+    // fromiOS: AVFoundation frames are full device screens. Keyed off the frame
+    // source, not isiOSMode — that flag is only set after the first frame
+    // confirms the device, so the probing frames would use the scrcpy bbox.
+    func processFrame(_ ci: CIImage, fromiOS: Bool = false) {
         frameCount += 1
         let fw = Int(ci.extent.width), fh = Int(ci.extent.height)
         if !loggedFirstFrame {
             loggedFirstFrame = true
             log("first frame: \(fw)x\(fh)")
-            if isiOSMode {
-                bboxOverride = CropRect(w: fw, h: fh, x: 0, y: 0)
-                log("iOS bbox set to full screen: \(bboxOverride!.string)")
-                for (i, crop) in crops.enumerated() {
-                    if crop.x + crop.w > fw || crop.y + crop.h > fh {
-                        log("WARNING: crop[\(i)] \(crop.string) exceeds device \(fw)x\(fh) — will be clamped")
-                    }
-                }
-            }
         }
-        if isiOSMode && (bboxOverride?.w != fw || bboxOverride?.h != fh) {
+        if fromiOS && (bboxOverride?.w != fw || bboxOverride?.h != fh) {
             bboxOverride = CropRect(w: fw, h: fh, x: 0, y: 0)
-            log("iOS bbox updated: \(fw)x\(fh)")
+            log("iOS bbox set to full screen: \(fw)x\(fh)")
+            for (i, crop) in crops.enumerated() where crop.x + crop.w > fw || crop.y + crop.h > fh {
+                log("WARNING: crop[\(i)] \(crop.string) exceeds device \(fw)x\(fh) — will be clamped")
+            }
         }
         let activeBBox = bboxOverride ?? bbox
         for (i, crop) in crops.enumerated() {
@@ -517,6 +617,10 @@ final class MasterRenderer: NSObject, SCStreamOutput, AVCaptureVideoDataOutputSa
     // Push a status placeholder to own Dock icon and every viewer's shm buffer.
     // Callers are on the main thread; shm writes hop onto captureQueue so they
     // never interleave with in-flight frame writes from the stream callback.
+    func publishiOSMode() {
+        captureQueue.sync { for fb in writers.values { fb.isiOS = true } }
+    }
+
     func broadcastPlaceholder(_ symbol: String) {
         let ctx = placeholderContext(symbol)
         if let data = ctx.data {
@@ -651,7 +755,11 @@ func startiOSCapture() async -> Bool {
     }
     if masterRenderer!.frameCount == 0 {
         log("no frames from iOS device after 5s — falling back to Android")
+        // Detach before stopping: a late frame (e.g. "Trust" tapped right at
+        // the timeout) would set the iOS bbox and skew every Android crop.
+        output.setSampleBufferDelegate(nil, queue: nil)
         session.stopRunning()
+        captureQueue.sync { masterRenderer!.bboxOverride = nil }
         return false
     }
 
@@ -688,7 +796,7 @@ var isiOSMode = false
 class StreamDelegate: NSObject, SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         log("stream stopped: \(error.localizedDescription)")
-        DispatchQueue.main.async { scheduleRetry() }
+        Task { @MainActor in scheduleRetry() }
     }
 }
 
@@ -699,6 +807,9 @@ var retryPending = false
 var captureAttempts = 0
 var screenOffPaused = false
 
+// Capture state (activeStream, retry counters) is main-actor only. Plain
+// `async` funcs run on the global executor, so these must be @MainActor.
+@MainActor
 func scheduleRetry() {
     guard !retryPending, !screenOffPaused else { return }
     retryPending = true
@@ -716,6 +827,7 @@ func scheduleRetry() {
 // Wait until the scrcpy window exists with a stable identity: scrcpy recreates
 // its window when the first video frame arrives, and a stream attached to the
 // transient window dies with -3805 (or worse, goes silently frameless).
+@MainActor
 func findStableWindow() async -> SCWindow? {
     var lastID: CGWindowID = 0
     var lastSize = CGSize.zero
@@ -739,6 +851,7 @@ func findStableWindow() async -> SCWindow? {
     return nil
 }
 
+@MainActor
 func startCapture() async {
     guard let w = await findStableWindow() else {
         masterFail("scrcpy window not found")
@@ -824,6 +937,8 @@ func startScreenStatePolling() {
 
 // MARK: - Viewer: poll shared memory
 
+var viewerFrameBuffer: FrameBuffer?  // viewer only, main thread
+
 func viewerLoop() {
     var fb: FrameBuffer?
     var lastSeq: UInt64 = 0
@@ -842,6 +957,7 @@ func viewerLoop() {
         if fb == nil {
             fb = FrameBuffer(index: myIndex, create: false)
             if fb == nil { return }  // master not up yet
+            viewerFrameBuffer = fb
             log("attached to \(shmPath(myIndex))")
         }
         guard let f = fb else { return }
@@ -956,6 +1072,11 @@ class SettingsWindowController: NSObject, NSWindowDelegate {
     private var countControl: NSSegmentedControl!
     private var screenOffCheck: NSButton!
     private var windowWidgets: [[NSView]] = []  // per-window widget groups, for show/hide
+    // Profile edits are drafted here and only written on Apply (Cancel discards).
+    private var profilePopup: NSPopUpButton!
+    private var deleteBtn: NSButton!
+    private var draft: [Profile] = []
+    private var draftIndex = 0
 
     func showSettings() {
         if let w = window, w.isVisible {
@@ -970,15 +1091,39 @@ class SettingsWindowController: NSObject, NSWindowDelegate {
     private func buildWindow() {
         // The UI supports at least 2 windows and grows to fit a hand-edited
         // config with more — opening Settings must never silently drop crops.
-        let maxWindows = max(2, allCrops.count)
+        draft = profiles
+        draftIndex = profiles.firstIndex { $0.name == activeProfile } ?? 0
+        let maxWindows = max(2, profiles.map(\.crops.count).max() ?? 0)
         let blockH: CGFloat = 88  // per-window block: title + 2 field rows
         let pw: CGFloat = 340
-        let ph: CGFloat = 138 + CGFloat(maxWindows) * blockH
+        let ph: CGFloat = 172 + CGFloat(maxWindows) * blockH
         let content = NSView(frame: NSRect(x: 0, y: 0, width: pw, height: ph))
 
-        let rowCount: CGFloat = ph - 32
-        let rowScreen: CGFloat = ph - 58
+        let rowProfile: CGFloat = ph - 34
+        let rowCount: CGFloat = ph - 66
+        let rowScreen: CGFloat = ph - 92
         let rowBtn: CGFloat = 14
+
+        let profileLabel = NSTextField(labelWithString: "Profile:")
+        profileLabel.frame = NSRect(x: 20, y: rowProfile + 2, width: 70, height: 20)
+        content.addSubview(profileLabel)
+
+        profilePopup = NSPopUpButton(frame: NSRect(x: 96, y: rowProfile, width: 110, height: 26), pullsDown: false)
+        profilePopup.target = self
+        profilePopup.action = #selector(profileSelected)
+        content.addSubview(profilePopup)
+
+        let saveAsBtn = NSButton(title: "另存为…", target: self, action: #selector(saveAsProfile))
+        saveAsBtn.bezelStyle = .rounded
+        saveAsBtn.controlSize = .small
+        saveAsBtn.frame = NSRect(x: 210, y: rowProfile + 1, width: 64, height: 24)
+        content.addSubview(saveAsBtn)
+
+        deleteBtn = NSButton(title: "删除", target: self, action: #selector(deleteDraftProfile))
+        deleteBtn.bezelStyle = .rounded
+        deleteBtn.controlSize = .small
+        deleteBtn.frame = NSRect(x: 274, y: rowProfile + 1, width: 50, height: 24)
+        content.addSubview(deleteBtn)
 
         let countLabel = NSTextField(labelWithString: "Windows:")
         countLabel.frame = NSRect(x: 20, y: rowCount, width: 70, height: 20)
@@ -1000,7 +1145,7 @@ class SettingsWindowController: NSObject, NSWindowDelegate {
         for wi in 0..<maxWindows {
             let crop = wi < allCrops.count ? allCrops[wi]
                 : CropRect.defaultWindows[min(wi, CropRect.defaultWindows.count - 1)]
-            let titleY = ph - 88 - CGFloat(wi) * blockH
+            let titleY = ph - 122 - CGFloat(wi) * blockH
             let fieldRowA = titleY - 26
             let fieldRowB = titleY - 56
 
@@ -1043,7 +1188,8 @@ class SettingsWindowController: NSObject, NSWindowDelegate {
             fields.append(rowFields)
             windowWidgets.append(groupWidgets)
         }
-        updateVisibility()
+        reloadPopup()
+        loadFields(draft[draftIndex].crops)
 
         let applyBtn = NSButton(title: "Apply", target: self, action: #selector(applySettings))
         applyBtn.frame = NSRect(x: 110, y: rowBtn, width: 80, height: 28)
@@ -1062,7 +1208,7 @@ class SettingsWindowController: NSObject, NSWindowDelegate {
             styleMask: [.titled, .closable],
             backing: .buffered, defer: false
         )
-        win.title = "dock-scrcpy Settings"
+        win.title = "dock-scrcpy Settings — \(draft[draftIndex].name)"
         win.contentView = content
         win.center()
         win.isReleasedWhenClosed = false
@@ -1169,43 +1315,153 @@ class SettingsWindowController: NSObject, NSWindowDelegate {
         pickerWindow = win
     }
 
-    @objc func applySettings() {
-        let count = countControl.selectedSegment + 1
+    private func reloadPopup() {
+        profilePopup.removeAllItems()
+        profilePopup.addItems(withTitles: draft.map(\.name))
+        profilePopup.selectItem(at: draftIndex)
+        deleteBtn.isEnabled = draft.count > 1
+        window?.title = "dock-scrcpy Settings — \(draft[draftIndex].name)"
+    }
+
+    private func loadFields(_ crops: [CropRect]) {
+        pickerWindow?.close()  // a pending pick must not land in another profile
+        window?.title = "dock-scrcpy Settings — \(draft[draftIndex].name)"
+        countControl.selectedSegment = min(max(crops.count, 1), fields.count) - 1
+        for (i, f) in fields.enumerated() {
+            let c = i < crops.count ? crops[i]
+                : CropRect.defaultWindows[min(i, CropRect.defaultWindows.count - 1)]
+            f[0].integerValue = c.w; f[1].integerValue = c.h
+            f[2].integerValue = c.x; f[3].integerValue = c.y
+        }
+        updateVisibility()
+    }
+
+    // Visible fields → crops; nil (and beep) if any is invalid.
+    private func readFields() -> [CropRect]? {
         var crops: [CropRect] = []
-        for i in 0..<count {
+        for i in 0...countControl.selectedSegment {
             let f = fields[i]
             let c = CropRect(w: f[0].integerValue, h: f[1].integerValue,
                              x: f[2].integerValue, y: f[3].integerValue)
             guard c.w > 0, c.h > 0, c.x >= 0, c.y >= 0 else {
                 NSSound.beep()
-                log("invalid crop for window \(i + 1): \(c.string) — not saved")
-                return
+                log("invalid crop for window \(i + 1): \(c.string)")
+                return nil
             }
             crops.append(c)
         }
+        return crops
+    }
+
+    // Stash the fields into the current draft profile before leaving it.
+    private func stashFields() -> Bool {
+        guard let crops = readFields() else { return false }
+        draft[draftIndex].crops = crops
+        return true
+    }
+
+    @objc func profileSelected() {
+        let idx = profilePopup.indexOfSelectedItem
+        guard idx != draftIndex else { return }
+        guard stashFields() else { profilePopup.selectItem(at: draftIndex); return }
+        draftIndex = idx
+        loadFields(draft[idx].crops)
+    }
+
+    // New profile from the fields as currently edited; the source profile keeps
+    // its saved crops. An existing name is overwritten.
+    @objc func saveAsProfile() {
+        guard let crops = readFields(), let name = promptProfileName() else { return }
+        if let i = draft.firstIndex(where: { $0.name == name }) {
+            draft[i].crops = crops
+            draftIndex = i
+        } else {
+            draft.append(Profile(name: name, crops: crops))
+            draftIndex = draft.count - 1
+        }
+        reloadPopup()
+    }
+
+    @objc func deleteDraftProfile() {
+        guard draft.count > 1 else { return }
+        draft.remove(at: draftIndex)
+        draftIndex = min(draftIndex, draft.count - 1)
+        reloadPopup()
+        loadFields(draft[draftIndex].crops)
+    }
+
+    // Writes all drafted profiles, activates the selected one, restarts.
+    @objc func applySettings() {
+        guard stashFields() else { return }
+        let target = draft[draftIndex]
+        if !isiOSMode, let scr = queryDeviceScreenSize(),
+           case let bad = outOfBoundsCrops(target.crops, screen: scr), !bad.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "crop 超出手机屏幕"
+            alert.informativeText = "「\(target.name)」的 Window \(bad.map { String($0 + 1) }.joined(separator: ", ")) 超出 \(scr.w)×\(scr.h)，scrcpy 会启动失败。请调整后再 Apply。"
+            alert.beginSheetModal(for: window!)
+            return
+        }
         turnScreenOffOnStart = screenOffCheck.state == .on
-        allCrops = crops
-        saveConfig(crops)
-        // Exit 2: start.sh restarts master (and viewers) with the new config.
-        log("settings saved: \(crops.map(\.string)) — restarting to apply")
-        dropDockTile()
-        stopScrcpy()
-        exit(2)
+        profiles = draft
+        activeProfile = draft[draftIndex].name
+        allCrops = draft[draftIndex].crops
+        saveConfig(allCrops)
+        log("settings saved, active profile \(activeProfile): \(allCrops.map(\.string))")
+        restartToApply()
     }
 
     @objc func closeSettings() { window?.close() }
-    func windowWillClose(_ notification: Notification) { window = nil }
+    func windowWillClose(_ notification: Notification) {
+        pickerWindow?.close()
+        window = nil
+    }
 }
 
 var settingsController: SettingsWindowController?
 
+func promptProfileName() -> String? {
+    let alert = NSAlert()
+    alert.messageText = "另存为 Profile"
+    alert.informativeText = "用当前编辑的 crop 新建 profile；同名会覆盖。Apply 后生效。"
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+    field.placeholderString = "如：竖屏浮窗"
+    alert.accessoryView = field
+    alert.addButton(withTitle: "保存")
+    alert.addButton(withTitle: "取消")
+    alert.window.initialFirstResponder = field
+    guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+    let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    if name.isEmpty { NSSound.beep(); return nil }
+    return name
+}
+
+// Exit 2: start.sh restarts master and viewers with the saved config.
+func restartToApply() -> Never {
+    log("restarting to apply config")
+    dropDockTile()
+    stopScrcpy()
+    exit(2)
+}
+
+func switchProfile(_ name: String) {
+    guard name != activeProfile, let p = profiles.first(where: { $0.name == name }) else { return }
+    log("switching profile \(activeProfile) → \(name)")
+    activeProfile = name
+    allCrops = p.crops
+    saveConfig(p.crops)
+    restartToApply()
+}
+
 // MARK: - App
 
-class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !isiOSMode {
+        // Viewers learn the mode from master via shm; unknown (not attached) → no tap.
+        let android = isMaster ? !isiOSMode : viewerFrameBuffer.map { !$0.isiOS } ?? false
+        if android {
             let crop = allCrops[myIndex]
             let cx = crop.x + crop.w / 2
             let cy = crop.y + crop.h / 2
@@ -1234,6 +1490,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         if isMaster {
             appMenu.addItem(makeBrightnessItem())
+            appMenu.addItem(.separator())
+            let profileItem = NSMenuItem(title: "Profile", action: nil, keyEquivalent: "")
+            let profileMenu = NSMenu(title: "Profile")
+            profileMenu.delegate = self  // rebuilt on open (menuNeedsUpdate)
+            profileItem.submenu = profileMenu
+            appMenu.addItem(profileItem)
             appMenu.addItem(.separator())
         }
         appMenu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
@@ -1289,6 +1551,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
+    // Profile submenu: switch only (⌘1…⌘9, restarts). Editing lives in Settings.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu.title == "Profile" else { return }
+        menu.removeAllItems()
+        for (i, p) in profiles.enumerated() {
+            let item = NSMenuItem(title: p.name, action: #selector(pickProfile(_:)),
+                                  keyEquivalent: i < 9 ? "\(i + 1)" : "")
+            item.representedObject = p.name
+            item.state = p.name == activeProfile ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "管理 Profile…", action: #selector(openSettings), keyEquivalent: "")
+    }
+
+    @objc func pickProfile(_ sender: NSMenuItem) {
+        if let name = sender.representedObject as? String { switchProfile(name) }
+    }
+
     @objc func openSettings() {
         if settingsController == nil { settingsController = SettingsWindowController() }
         settingsController!.showSettings()
@@ -1316,6 +1597,7 @@ if isMaster {
         masterRenderer?.broadcastPlaceholder("hourglass")
         if await startiOSCapture() {
             isiOSMode = true
+            masterRenderer?.publishiOSMode()
             startiOSWatchdog()
             log("running in iOS mode (no scrcpy, no adb)")
         } else {
@@ -1323,10 +1605,18 @@ if isMaster {
             await killStaleScrcpy()
             await waitForAdbDevice()
             pushScreenPowerJars()
-            if turnScreenOffOnStart { devicePanelOn = false }
-            launchScrcpy()
-            await startCapture()
-            startScreenStatePolling()
+            if let scr = queryDeviceScreenSize(),
+               case let bad = outOfBoundsCrops(allCrops, screen: scr), !bad.isEmpty {
+                // Don't launch scrcpy (it would exit → restart storm). Stay up
+                // with the menu so the user can switch profile / fix Settings.
+                log("ERROR: profile \(activeProfile) crop(s) \(bad.map { $0 + 1 }) exceed device \(scr.w)x\(scr.h) — scrcpy not started")
+                masterRenderer?.broadcastPlaceholder("exclamationmark.triangle")
+            } else {
+                if turnScreenOffOnStart { devicePanelOn = false }
+                launchScrcpy()
+                await startCapture()
+                startScreenStatePolling()
+            }
         }
         appDel.setupMenu()
     }

@@ -1,14 +1,23 @@
 #!/bin/bash
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
+# Must match the app: only entries with integer w/h/x/y count (others are
+# dropped there, and an extra viewer would exit "index out of range").
+# Unparseable / no valid entries → the app falls back to 2 default windows.
 window_count() {
-    python3 -c '
-import json, os
-p = os.path.expanduser("~/.config/dock-scrcpy.conf")
-try:
-    print(len(json.load(open(p))["windows"]))
-except Exception:
-    print(2)'
+    local n
+    # Empty/invalid "windows" → the app uses the active profile (or the first
+    # one), so mirror that here.
+    n=$(jq '
+        def valid: [.[]? | select(all(.w, .h, .x, .y; type == "number" and . == floor))] | length;
+        def tidy: (. // "") | gsub("^\\s+|\\s+$"; "");
+        (.windows | valid) as $n
+        | if $n > 0 then $n else
+            [.profiles[]? | select((.name | tidy) != "" and (.windows | valid) > 0)] as $ps
+            | (.profile | tidy) as $p
+            | (($ps | map(select((.name | tidy) == $p)) | first) // ($ps | first) // {}) | .windows | valid
+          end' ~/.config/dock-scrcpy.conf 2>/dev/null)
+    if [ -n "$n" ] && [ "$n" -gt 0 ] 2>/dev/null; then echo "$n"; else echo 2; fi
 }
 
 # Dock appends tiles in the order apps register as Foreground, so launch
@@ -79,7 +88,7 @@ while true; do
     fi
     if [ "$FAILS" -ge 5 ]; then
         echo "start.sh: $FAILS fast failures — backing off 30s" >&2
-        sleep 30
+        sleep 30 & wait $!  # interruptible: traps run during wait, not during sleep
     else
         echo "start.sh: restarting (exit $code)" >&2
         sleep 1
