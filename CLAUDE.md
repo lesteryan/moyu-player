@@ -33,7 +33,7 @@ swiftc -O -o dock-scrcpy dock-scrcpy.swift -framework ScreenCaptureKit -framewor
 master/viewer + 共享内存。两种捕获模式自动切换：
 
 - **iOS 模式** — 检测到 USB 连接的 iPhone/iPad 时启用。master 通过 AVFoundation `AVCaptureSession` 直接捕获设备屏幕画面（`CoreMediaIO` 启用 iOS 设备发现），帧回调走同一个 `processFrame` 路径。不启动 scrcpy、不用 SCK、不依赖 adb。bboxOverride 在首帧时设为设备全屏分辨率，crop 坐标直接对应设备屏幕像素。限制：无触控反馈（iOS 无公开远程触控注入接口），Dock 图标点击无操作。
-- **Android 模式（默认）** — 无 iOS 设备时走此路径。master 计算所有 crop 的 bounding box，启动 scrcpy 带 `--crop=bbox`（服务端第一次裁剪），用**单条** SCStream 捕获 scrcpy 窗口，渲染所有 crop。Dock 图标点击 → `adb shell input tap` crop 中心实现暂停/播放。
+- **Android 模式（默认）** — 无 iOS 设备时走此路径。master 计算所有 crop 的 bounding box，启动 scrcpy 带 `--crop=bbox`（服务端第一次裁剪），用**单条** SCStream 捕获 scrcpy 窗口，渲染所有 crop。Dock 图标点击 → `adb shell input tap` 该图标 crop 中心实现暂停/播放；菜单「播放/暂停」（⌘P）则在所有 crop 的 bbox 中心连点两下（同一条 `adb shell` 里 `input tap; sleep 1; input tap`——第一下给播放器焦点，第二下才切换）（整块投屏画面的中心，iOS 模式不显示，viewer 未连上 master 时置灰）。
 - **master (index 0)** — 自己的 crop 直接设为 Dock 图标，其余 crop 缩放到 128×128 BGRA 写入 `/tmp/dock-scrcpy-frame-<i>.raw`（mmap，头部 `[seq][mode]`：seq 是 seqlock 计数器，mode=1 表示 iOS——viewer 据此决定 Dock 点击要不要发 adb tap，因为 `isiOSMode` 只有 master 知道）。管理 scrcpy 生命周期（Android 模式），提供 Settings 菜单（⌘,）。每 5s `adb shell dumpsys power` 轮询 `mWakefulness`（仅 Android 模式）：熄屏 → 停 SCStream 省电 + 广播伪装图标（index 0 → Phone.app、index 1+ → Photos.app 的系统图标，加载失败回退 moon）；亮屏 → 重新 startCapture（scheduleRetry 在 `screenOffPaused` 时被抑制，避免误重试）。
 - **viewer (index ≥1)** — 纯共享内存读取器，**120Hz 轮询 seq 头**（8 字节读，廉价），变化才拷贝像素并更新 Dock 图标；拷贝后复核 seq 防撕裂。**完全不碰 ScreenCaptureKit**。启动显示 hourglass 占位，10s 无新帧显示 iphone.slash。（曾用 30Hz 轮询：与 master 的 30fps 推帧成两个自由时钟，相位差最多一整帧且拍频跳帧，肉眼可见一个图标恒定慢半拍——勿回退）
 - **状态占位图标** — `placeholderContext(symbol)` 生成深灰底 + 白色 SF Symbol 的 128×128 帧；master 的 `broadcastPlaceholder` 同时设自己图标并写入所有 viewer shm。启动 hourglass、无 adb 设备 / masterFail 时 iphone.slash、crop 越界时 exclamationmark.triangle、熄屏时显示伪装图标（Phone/Photos，`broadcastSleepCamo`）。
@@ -65,6 +65,7 @@ master/viewer + 共享内存。两种捕获模式自动切换：
 
 - **重启 Dock 会断开已运行进程的图标更新通道**（`applicationIconImage` 设了也不生效）。需要重启 Dock 时顺序必须是：停 dock-scrcpy → 重启 Dock → 再启动 dock-scrcpy。
 - **Dock "最近使用的 App" 区会堆积 exec 僵尸图标**（dock-scrcpy 每次退出都进 recents，且持久化、Dock 重启不清）。且 **Dock 被 SIGTERM 杀时会把内存里的旧配置回写 prefs**，覆盖掉 `defaults write`——改 Dock 配置必须 `defaults write` 后立刻 `kill -9 <Dock pid>`。当前已关闭 recents（恢复：`defaults write com.apple.dock show-recents -bool true`）。
+- **master 菜单必须在启动 Task 之前建**：`waitForAdbDevice` 没设备时会无限循环，菜单放在 Task 末尾就永远不出现，没法 ⌘Q。现在开头先 `setupMenu()` 一次，模式确定后再重建一次（iOS 模式去掉黑屏项）。
 - **进程退出前先 `setActivationPolicy(.accessory)` 摘掉自己的 Dock 图标**，否则突然退出可能留 ghost tile。
 - **清理 scrcpy 必须递归杀进程树**（bash → run → scrcpy 三层）：启动初期 `scrcpyWindowPID` 尚未从窗口解析出来，只 terminate `Process` 句柄会留 scrcpy 孤儿（代码里 `processTree` + `killHard`）。
 

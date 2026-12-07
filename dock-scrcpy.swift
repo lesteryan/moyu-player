@@ -1459,15 +1459,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     func applicationDidFinishLaunching(_ n: Notification) {
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // Viewers learn the mode from master via shm; unknown (not attached) → no tap.
-        let android = isMaster ? !isiOSMode : viewerFrameBuffer.map { !$0.isiOS } ?? false
-        if android {
-            let crop = allCrops[myIndex]
-            let cx = crop.x + crop.w / 2
-            let cy = crop.y + crop.h / 2
-            DispatchQueue.global().async { runAdb(["shell", "input", "tap", "\(cx)", "\(cy)"]) }
-        }
+        let crop = allCrops[myIndex]
+        tapDevice(x: crop.x + crop.w / 2, y: crop.y + crop.h / 2)
         return false
+    }
+
+    // Viewers learn the mode from master via shm; unknown (not attached) → no tap.
+    private var canTapDevice: Bool {
+        isMaster ? !isiOSMode : viewerFrameBuffer.map { !$0.isiOS } ?? false
+    }
+
+    // count > 1: taps 1s apart in one adb shell (gap timed on device, not
+    // stretched by per-call adb overhead).
+    private func tapDevice(x: Int, y: Int, count: Int = 1) {
+        guard canTapDevice else { return }
+        let cmd = Array(repeating: "input tap \(x) \(y)", count: count).joined(separator: "; sleep 1; ")
+        DispatchQueue.global().async { runAdb(["shell", cmd]) }
+    }
+
+    // Center of the whole projected area (bbox of all crops), i.e. the middle
+    // of the video spanning the icons — not one icon's crop center.
+    // First tap focuses the player, the second toggles play/pause.
+    @objc func togglePlayPause() {
+        tapDevice(x: bbox.x + bbox.w / 2, y: bbox.y + bbox.h / 2, count: 2)
     }
 
     func applicationWillTerminate(_ n: Notification) {
@@ -1485,6 +1499,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         if !isiOSMode {
+            appMenu.addItem(withTitle: "播放/暂停", action: #selector(togglePlayPause), keyEquivalent: "p")
             appMenu.addItem(withTitle: "黑屏", action: #selector(toggleScreen), keyEquivalent: "d")
             appMenu.addItem(.separator())
         }
@@ -1532,6 +1547,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
 
     // Single toggle item: title follows the polled panel state.
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(togglePlayPause) { return canTapDevice }
         if item.action == #selector(toggleScreen) {
             switch devicePanelOn {
             case true?: item.title = "黑屏"
@@ -1593,6 +1609,10 @@ let signalSources: [DispatchSourceSignal] = [SIGINT, SIGTERM, SIGHUP].map { sig 
 }
 
 if isMaster {
+    // Menu up front: startup can block indefinitely (waitForAdbDevice loops
+    // with no device), and Quit/Settings must work meanwhile. Rebuilt below
+    // once the mode is known (iOS drops the screen toggle).
+    appDel.setupMenu()
     Task { @MainActor in
         masterRenderer?.broadcastPlaceholder("hourglass")
         if await startiOSCapture() {
